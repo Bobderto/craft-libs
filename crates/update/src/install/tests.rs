@@ -854,6 +854,58 @@ pub(crate) mod macos_checks {
         app
     }
 
+    #[trial]
+    #[ignore = "subprocess fixture for the macOS update guard"]
+    fn mac_bundle_process_waits_for_the_test() {
+        println!("\nready");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
+    #[trial]
+    fn mac_update_blocks_the_editor_but_allows_a_running_cli() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::Builder::new().prefix("craft update [probe] ").tempdir().unwrap();
+        let path = bundle(dir.path(), "0.4.0");
+        let executables = path.join("Contents/MacOS");
+        let binary = std::env::current_exe().unwrap();
+        for name in ["PhotoCraft", "photocraft-cli"] {
+            std::fs::copy(&binary, executables.join(name)).unwrap();
+        }
+        let start = |mut process: std::process::Command| {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            process.args(["--ignored", "--exact", &format!("{module}::mac_bundle_process_waits_for_the_test"), "--nocapture"]);
+            crate::process::tests::RunningProbe::start_ready(process)
+        };
+
+        let app = photocraft();
+        let installed = crate::detect::macos::read_bundle(app, &path).unwrap();
+        let release = release::release_from_sums(app.repo, "v0.3.0", &[("a".repeat(64), "photocraft-0.3.0-macos-universal.dmg".into())]);
+        let http = Http::new(crate::TEST_AGENT).unwrap();
+        let paths = Paths::under(dir.path());
+        let stop = Stop::default();
+        let locations = InstallLocations::default();
+        let check_update = || {
+            let mut job = Job { http: &http, paths: &paths, stop: &stop, phase: &mut |_| {}, install_locations: &locations, replace: false };
+            install_at(app, &release, &release.assets[0], PackageKind::Dmg, Some(&installed), None, &mut job, None).unwrap_err()
+        };
+
+        let _cli = start(process::command(executables.join("photocraft-cli")));
+        // The downgrade check is after the process guard and before fetching anything.
+        let result = check_update();
+        assert!(result.contains("installed version") && result.contains("newer"), "{result}");
+        let mut editor = process::command("./PhotoCraft");
+        editor.current_dir(&executables).arg0("editor");
+        let editor = start(editor);
+        let result = check_update();
+        assert!(result.contains("is running"), "{result}");
+        let alias = dir.path().join("Alias.app");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert_eq!(process::running(&alias), Ok(true));
+        drop(editor);
+        assert_eq!(process::running(&alias), Ok(false));
+    }
+
     /// Runs `hdiutil` with `args` (the caller holds its [`macos::disk_image_turn`]). The disk-image
     /// helper can turn a request away with EAGAIN ("Resource temporarily unavailable") while it
     /// is busy elsewhere, as on shared CI runners; that reply alone is asked again, after a

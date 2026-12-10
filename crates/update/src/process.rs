@@ -96,6 +96,20 @@ pub fn run_command(cmd: Command, program: &str, timeout: Duration) -> Result<Str
 }
 
 fn run_command_detailed(cmd: Command, program: &str, timeout: Duration) -> Result<String, HelperFailure> {
+    let (status, out, err) = run_command_output(cmd, program, timeout)?;
+    if status.success() {
+        return Ok(out);
+    }
+    let reason = err.trim();
+    let reason = if reason.is_empty() { format!("{program} failed ({status})") } else { reason.to_string() };
+    Err(match status.code() {
+        Some(code) => HelperFailure::Exited { code, reason },
+        None => HelperFailure::Unfinished(reason),
+    })
+}
+
+/// Like the other bounded helper calls, but gives checks access to the exit status and both pipes.
+fn run_command_output(cmd: Command, program: &str, timeout: Duration) -> Result<(ExitStatus, String, String), HelperFailure> {
     let mut start = None;
     run_command_until(cmd, program, timeout, move |_| {
         let start = *start.get_or_insert_with(Instant::now);
@@ -129,7 +143,7 @@ fn run_command_until(
     program: &str,
     timeout: Duration,
     mut keep_waiting: impl FnMut(Pending) -> bool,
-) -> Result<String, HelperFailure> {
+) -> Result<(ExitStatus, String, String), HelperFailure> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -166,16 +180,7 @@ fn run_command_until(
         }
     }
     let text = |pipe: std::thread::JoinHandle<Vec<u8>>| String::from_utf8_lossy(&pipe.join().unwrap_or_default()).into_owned();
-    let (out, err) = (text(stdout), text(stderr));
-    if status.success() {
-        return Ok(out);
-    }
-    let reason = err.trim();
-    let reason = if reason.is_empty() { format!("{program} failed ({status})") } else { reason.to_string() };
-    Err(match status.code() {
-        Some(code) => HelperFailure::Exited { code, reason },
-        None => HelperFailure::Unfinished(reason),
-    })
+    Ok((status, text(stdout), text(stderr)))
 }
 
 /// Captures at most 8 MB of a child's pipe and drains the rest on its own thread.
@@ -459,15 +464,21 @@ fn explorer_select_arg(path: &Path) -> Option<std::ffi::OsString> {
     Some(arg)
 }
 
-/// Whether a process started from inside `path` (an exe, an AppImage, or a `.app`) is running.
+/// Whether `path` (an exe, an AppImage, or a `.app`'s main executable) is running.
 pub fn is_running(path: &Path) -> bool {
     running(path).unwrap_or(false)
 }
 
-/// Whether a process started from inside `path` (an exe, an AppImage, or a `.app`) is running.
+/// Whether `path` (an exe, an AppImage, or a `.app`'s main executable) is running.
 /// On macOS, `Err` gives the reason the check got no answer. On other systems a check that gets
 /// no answer counts as "not running", since `pgrep` isn't installed on every Linux system.
 pub fn running(path: &Path) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        && let Some(running) = mac_bundle_running(path)
+    {
+        return Ok(running);
+    }
     if cfg!(target_os = "macos") {
         let p = path.to_str().ok_or("unusual characters in the app's path")?;
         return pgrep_answer(run_detailed("/usr/bin/pgrep", &["-f", "--", &pgrep_pattern(p)], Duration::from_secs(30)));
@@ -488,6 +499,29 @@ pub fn running(path: &Path) -> Result<bool, String> {
         } else {
             capture("pgrep", &["-f", "--", &pattern], Duration::from_secs(5)).is_some()
         })
+    }
+}
+
+/// A bundle can contain headless helpers that stay alive after its editor exits.
+/// Check for a process with the bundle's main executable mapped as program text.
+/// If macOS cannot answer, fall back to the conservative bundle-wide check.
+#[cfg(target_os = "macos")]
+fn mac_bundle_running(bundle: &Path) -> Option<bool> {
+    let info = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
+    let name = info.as_dictionary()?.get("CFBundleExecutable")?.as_string()?;
+    if Path::new(name).file_name() != Some(OsStr::new(name)) {
+        return None;
+    }
+    let executable = bundle.join("Contents/MacOS").join(name).canonicalize().ok()?;
+    const LSOF: &str = "/usr/sbin/lsof";
+    let mut check = command(LSOF);
+    check.args(["-nP", "-a", "-d", "txt", "-F", "p", "--"]).arg(executable);
+    let (status, matches, diagnostics) = run_command_output(check, LSOF, Duration::from_secs(5)).ok()?;
+    match status.code() {
+        Some(0) if !matches.trim().is_empty() => Some(true),
+        // lsof exits with 1 both for no matching file and for failures it diagnoses.
+        Some(1) if matches.trim().is_empty() && diagnostics.trim().is_empty() => Some(false),
+        _ => None,
     }
 }
 
@@ -536,17 +570,22 @@ pub(crate) mod tests {
 
     impl RunningProbe {
         pub(crate) fn start(path: &str) -> Self {
-            let child = command("/bin/sh")
-                .args(["-c", "printf 'ready\\n'; read line", path])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
+            let mut shell = command("/bin/sh");
+            shell.args(["-c", "printf 'ready\\n'; read line", path]);
+            Self::start_ready(shell)
+        }
+
+        pub(crate) fn start_ready(mut fixture: Command) -> Self {
+            let child = fixture.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
             let mut probe = Self(child);
-            let mut ready = String::new();
-            BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut ready).unwrap();
-            assert_eq!(ready, "ready\n");
+            let mut stdout = BufReader::new(probe.0.stdout.take().unwrap());
+            loop {
+                let mut line = String::new();
+                assert!(stdout.read_line(&mut line).unwrap() > 0, "process fixture exited before it was ready");
+                if line.trim() == "ready" {
+                    break;
+                }
+            }
             probe
         }
     }
@@ -715,7 +754,7 @@ pub(crate) mod inherited_pipe_tests {
             }
         });
         // The output is more than 8 MB, so a failure shows only its length.
-        assert_eq!(result.map(|output| output.len()), Err(HelperFailure::Unfinished("the fixture didn't finish within 5 seconds".into())));
+        assert_eq!(result.map(|(_, output, _)| output.len()), Err(HelperFailure::Unfinished("the fixture didn't finish within 5 seconds".into())));
         // Lets the descendant go and waits until it has closed its end. The read time limit set when
         // it connected only stops a broken test. macOS refuses socket options once both directions
         // are shut, which happens as soon as the descendant closes its end after this shutdown.
